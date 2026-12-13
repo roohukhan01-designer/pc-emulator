@@ -1224,11 +1224,7 @@ object BuiltinPrograms {
     fun seedDiskIfNeeded(disk: VirtualDisk) {
         val assembler = X86Assembler()
         for (spec in specs) {
-            val asmName = "${spec.baseName}.ASM"
             val comName = "${spec.baseName}.COM"
-            if (!disk.exists(asmName)) {
-                disk.writeText(asmName, spec.asmSource)
-            }
             if (!disk.exists(comName)) {
                 val res = assembler.assemble(spec.asmSource)
                 if (res.ok) {
@@ -1236,24 +1232,13 @@ object BuiltinPrograms {
                 }
             }
         }
-        if (!disk.exists("AUTOEXEC.BAT")) {
-            disk.writeText(
-                "AUTOEXEC.BAT",
-                "@ECHO OFF\r\nVER\r\nECHO PocketPC x86 Virtual Machine Ready.\r\nECHO Type DIR to list programs, or HELP for commands.\r\n"
-            )
-        }
         if (!disk.exists("README.TXT")) {
             disk.writeText(
                 "README.TXT",
-                "PocketPC x86 Real-Mode System Environment\r\n" +
-                    "-----------------------------------------\r\n" +
-                    "CPU   : 8086/80186 Real-Mode Emulator (1 MB RAM)\r\n" +
-                    "VIDEO : VGA Mode 03h (80x25 Text) & Mode 13h (320x200x256)\r\n" +
-                    "AUDIO : PIT Channel 2 PC Speaker Synthesizer\r\n" +
-                    "INPUT : AT Keyboard + Microsoft Mouse (INT 33h)\r\n" +
-                    "DISK  : Persistent C:\\ Drive + .COM / MZ .EXE Loader\r\n\r\n" +
-                    "Try running: SNAKE, PONG, BRICK, PLASMA, SYSINFO, HELLO\r\n" +
-                    "Or import your own .COM / .EXE / .ASM files in Drive C:!\r\n"
+                "PocketPC 16-bit DOS Environment\r\n" +
+                    "-------------------------------\r\n" +
+                    "Supports: 16-bit DOS .COM, MZ .EXE, .BAT, and .ZIP packages.\r\n" +
+                    "Apps on C:\\: SNAKE, PONG, BRICK, PLASMA, SYSINFO, HELLO\r\n"
             )
         }
     }

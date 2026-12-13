@@ -1,11 +1,15 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,12 +27,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.DeveloperBoard
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.Button
@@ -38,6 +42,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -68,20 +73,29 @@ import com.example.ui.theme.PhosphorEmerald
 import com.example.ui.theme.SlateCard
 import com.example.ui.theme.SlateCardElevated
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MachineScreen(
     uiState: VmUiState,
-    onTogglePower: () -> Unit,
     onColdReset: () -> Unit,
-    onOpenConsole: () -> Unit,
+    onOpenMonitor: () -> Unit,
     onLaunchProgram: (String) -> Unit,
+    onInspectProgram: (String) -> Unit,
+    onInstallFromUri: (android.net.Uri) -> Unit,
     onSetCpuSpeed: (Int) -> Unit,
     onToggleScanlines: (Boolean) -> Unit,
     onToggleSpeaker: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val externalExecutables = uiState.diskFiles.filter { file ->
-        file.isExecutable && BuiltinPrograms.specs.none { "${it.baseName}.COM".equals(file.name, ignoreCase = true) }
+    val installerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onInstallFromUri(uri)
+    }
+
+    val builtinNames = BuiltinPrograms.specs.map { "${it.baseName}.COM" }.toSet()
+    val userExecutables = uiState.installedExecutables.filter {
+        it.relativePath.uppercase() !in builtinNames
     }
 
     LazyColumn(
@@ -89,7 +103,7 @@ fun MachineScreen(
             .fillMaxSize()
             .background(ObsidianBg),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Hero Workstation Card
         item {
@@ -107,7 +121,7 @@ fun MachineScreen(
                     ) {
                         Image(
                             painter = painterResource(id = R.drawable.img_workstation_hero),
-                            contentDescription = "PocketPC x86 Virtual Workstation",
+                            contentDescription = "PocketPC Environment",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -116,25 +130,22 @@ fun MachineScreen(
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        listOf(
-                                            Color.Transparent,
-                                            ObsidianBg.copy(alpha = 0.85f)
-                                        )
+                                        listOf(ObsidianBg.copy(alpha = 0.25f), ObsidianBg.copy(alpha = 0.94f))
                                     )
                                 )
                         )
-                        // Status pill top-left
+
                         val (dotColor, stateLabel) = when (uiState.powerState) {
                             VmPowerState.POWERED_OFF -> CrimsonFault to "STANDBY"
-                            VmPowerState.DOS_SHELL -> PhosphorEmerald to "DOS READY"
-                            VmPowerState.RUNNING_BINARY -> CyberCyan to "EXECUTING ${uiState.activeProgram}"
+                            VmPowerState.DOS_SHELL -> PhosphorEmerald to "SYSTEM READY"
+                            VmPowerState.RUNNING_BINARY -> CyberCyan to "RUNNING ${uiState.activeProgram}"
                             VmPowerState.PAUSED -> AmberDiag to "PAUSED"
-                            VmPowerState.HALTED_FAULT -> CrimsonFault to "CPU FAULT"
+                            VmPowerState.HALTED_FAULT -> CrimsonFault to "STOPPED"
                         }
                         Surface(
-                            color = ObsidianBg.copy(alpha = 0.82f),
+                            color = ObsidianBg.copy(alpha = 0.85f),
                             shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, dotColor.copy(alpha = 0.5f)),
+                            border = BorderStroke(1.dp, dotColor.copy(alpha = 0.55f)),
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(12.dp)
@@ -153,7 +164,9 @@ fun MachineScreen(
                                 Text(
                                     text = stateLabel,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = dotColor
+                                    color = dotColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -161,124 +174,169 @@ fun MachineScreen(
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(16.dp)
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "PocketPC x86",
+                                text = "PocketPC",
                                 style = MaterialTheme.typography.headlineLarge,
-                                color = MaterialTheme.colorScheme.onBackground
+                                color = MaterialTheme.colorScheme.onBackground,
+                                fontWeight = FontWeight.Bold
                             )
-                            Text(
-                                text = "Real-Mode 8086/186 VM • 1MB RAM • VGA 256-Color",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = CyberCyan
-                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                SpecBadge("x86-16 & x86-32", PhosphorEmerald)
+                                SpecBadge("DOS + Win32 PE", CyberCyan)
+                                SpecBadge("VGA 256C", AmberDiag)
+                            }
                         }
                     }
 
-                    // Power & Console Actions
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
-                            onClick = onOpenConsole,
+                            onClick = { installerLauncher.launch(arrayOf("*/*")) },
                             modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("open_console_button"),
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .testTag("install_pc_app_button"),
+                            shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = PhosphorEmerald,
                                 contentColor = ObsidianBg
                             )
                         ) {
-                            Icon(Icons.Rounded.Terminal, contentDescription = "Open DOS Console", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Console", fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Rounded.FolderZip, contentDescription = "Install PC App or ZIP Package")
+                            Spacer(Modifier.width(8.dp))
+                            Text("Install & Run .EXE / .COM / .ZIP", fontWeight = FontWeight.Bold)
                         }
 
-                        OutlinedButton(
-                            onClick = onColdReset,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("cold_reset_button"),
-                            border = BorderStroke(1.dp, HairlineBorder)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Rounded.RestartAlt, contentDescription = "Cold Reset VM", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Reset")
-                        }
+                            OutlinedButton(
+                                onClick = onOpenMonitor,
+                                border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.55f)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_monitor_button")
+                            ) {
+                                Icon(Icons.Rounded.Terminal, contentDescription = "Open PC Monitor", tint = CyberCyan, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open Monitor", color = CyberCyan, fontWeight = FontWeight.SemiBold)
+                            }
 
-                        OutlinedButton(
-                            onClick = onTogglePower,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("toggle_power_button"),
-                            border = BorderStroke(
-                                1.dp,
-                                if (uiState.powerState == VmPowerState.POWERED_OFF) PhosphorEmerald else CrimsonFault.copy(alpha = 0.6f)
-                            )
-                        ) {
-                            Icon(
-                                Icons.Rounded.PowerSettingsNew,
-                                contentDescription = "Toggle VM Power",
-                                tint = if (uiState.powerState == VmPowerState.POWERED_OFF) PhosphorEmerald else CrimsonFault,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            OutlinedButton(
+                                onClick = onColdReset,
+                                border = BorderStroke(1.dp, HairlineBorder),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cold_reset_button")
+                            ) {
+                                Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset PC", modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Reset")
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Hardware Specs Row
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                HardwareChip(
-                    icon = Icons.Rounded.DeveloperBoard,
-                    label = "CPU",
-                    value = "8086/186",
-                    accent = PhosphorEmerald,
-                    modifier = Modifier.weight(1f)
-                )
-                HardwareChip(
-                    icon = Icons.Rounded.Memory,
-                    label = "RAM",
-                    value = "640K/1M",
-                    accent = CyberCyan,
-                    modifier = Modifier.weight(1f)
-                )
-                HardwareChip(
-                    icon = Icons.Rounded.Tv,
-                    label = "VIDEO",
-                    value = if (uiState.registers.videoMode == 0x13) "320x200" else "80x25",
-                    accent = AmberDiag,
-                    modifier = Modifier.weight(1f)
-                )
+        // User-Installed Executables
+        if (userExecutables.isNotEmpty()) {
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.Apps, contentDescription = null, tint = CyberCyan)
+                    Text("Installed PC Programs", style = MaterialTheme.typography.headlineMedium)
+                }
+            }
+            items(userExecutables, key = { it.relativePath }) { entry ->
+                val ext = entry.name.substringAfterLast('.', "EXE").uppercase()
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.35f)),
+                    colors = CardDefaults.cardColors(containerColor = SlateCard),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            color = CyberCyan.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.35f)),
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(ext.take(3), style = MaterialTheme.typography.labelSmall, color = CyberCyan, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = entry.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "C:\\${entry.relativePath.replace('/', '\\')} • ${formatReadableSize(entry.sizeBytes)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { onInspectProgram("C:/${entry.relativePath}") },
+                            modifier = Modifier.testTag("inspect_user_${entry.name.lowercase()}")
+                        ) {
+                            Icon(Icons.Rounded.Info, contentDescription = "Inspect ${entry.name}", tint = CyberCyan)
+                        }
+
+                        Button(
+                            onClick = { onLaunchProgram("C:/${entry.relativePath}") },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("launch_user_${entry.name.lowercase()}"),
+                            colors = ButtonDefaults.buttonColors(containerColor = CyberCyan, contentColor = ObsidianBg),
+                            contentPadding = PaddingValues(horizontal = 14.dp)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Run ${entry.name}")
+                            Spacer(Modifier.width(4.dp))
+                            Text("Run", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
         }
 
-        // Built-in PC Apps & Games Header
+        // Built-in Games & Apps Header
         item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(Icons.Rounded.SportsEsports, contentDescription = null, tint = PhosphorEmerald)
-                Text(
-                    text = "PC Applications & Games (C:\\)",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+            Text(
+                text = "Included Apps & Games",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onBackground
+            )
         }
 
-        // Launchable x86 Programs
         items(BuiltinPrograms.specs, key = { it.baseName }) { spec ->
             val comName = "${spec.baseName}.COM"
             val accent = when (spec.category) {
@@ -320,24 +378,17 @@ fun MachineScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = spec.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            Surface(
-                                color = SlateCardElevated,
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
+                            Text(spec.title, style = MaterialTheme.typography.titleMedium)
+                            Surface(color = SlateCardElevated, shape = RoundedCornerShape(6.dp)) {
                                 Text(
-                                    text = comName,
+                                    text = spec.category,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = accent,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
                         }
-                        Spacer(Modifier.height(3.dp))
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             text = spec.description,
                             style = MaterialTheme.typography.bodyMedium,
@@ -345,12 +396,8 @@ fun MachineScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            text = spec.controlsHint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CyberCyan
-                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(spec.controlsHint, style = MaterialTheme.typography.labelSmall, color = CyberCyan)
                     }
 
                     Button(
@@ -358,10 +405,7 @@ fun MachineScreen(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("launch_${spec.baseName.lowercase()}"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = accent,
-                            contentColor = ObsidianBg
-                        ),
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = ObsidianBg),
                         contentPadding = PaddingValues(horizontal = 14.dp)
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = "Run ${spec.title}")
@@ -372,53 +416,7 @@ fun MachineScreen(
             }
         }
 
-        // User-compiled or Imported .COM / .EXE binaries
-        if (externalExecutables.isNotEmpty()) {
-            item {
-                Text(
-                    text = "User & Imported Executables",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = CyberCyan
-                )
-            }
-            items(externalExecutables, key = { it.name }) { entry ->
-                Card(
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, HairlineBorder),
-                    colors = CardDefaults.cardColors(containerColor = SlateCard),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(entry.name, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "${entry.sizeBytes} bytes on C:\\",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Button(
-                            onClick = { onLaunchProgram(entry.name) },
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("launch_user_${entry.name.lowercase()}"),
-                            colors = ButtonDefaults.buttonColors(containerColor = CyberCyan, contentColor = ObsidianBg)
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Run ${entry.name}")
-                            Spacer(Modifier.width(4.dp))
-                            Text("Run")
-                        }
-                    }
-                }
-            }
-        }
-
-        // VM Hardware Settings Card
+        // System Settings Card
         item {
             Card(
                 shape = MaterialTheme.shapes.medium,
@@ -430,26 +428,26 @@ fun MachineScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Hardware Configuration", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Memory, contentDescription = null, tint = PhosphorEmerald, modifier = Modifier.size(20.dp))
+                        Text("Hardware & Display", style = MaterialTheme.typography.titleMedium)
+                    }
 
-                    Text(
-                        "CPU Clock Target",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         val speeds = listOf(
-                            100_000 to "XT 4.77MHz",
+                            100_000 to "XT 4.7MHz",
                             250_000 to "AT 12MHz",
-                            600_000 to "386 Turbo"
+                            600_000 to "Turbo"
                         )
                         speeds.forEach { (ips, title) ->
-                            val selected = uiState.settings.cpuSpeedIps == ips
                             FilterChip(
-                                selected = selected,
+                                selected = uiState.settings.cpuSpeedIps == ips,
                                 onClick = { onSetCpuSpeed(ips) },
                                 label = { Text(title, style = MaterialTheme.typography.labelSmall) },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -475,10 +473,7 @@ fun MachineScreen(
                                 contentDescription = null,
                                 tint = PhosphorEmerald
                             )
-                            Column {
-                                Text("PC Speaker Audio", style = MaterialTheme.typography.bodyLarge)
-                                Text("PIT Channel 2 square-wave synth", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
+                            Text("PC Speaker Sound", style = MaterialTheme.typography.bodyLarge)
                         }
                         Switch(
                             checked = uiState.settings.speakerEnabled,
@@ -494,10 +489,7 @@ fun MachineScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Icon(Icons.Rounded.Tv, contentDescription = null, tint = CyberCyan)
-                            Column {
-                                Text("CRT Scanlines", style = MaterialTheme.typography.bodyLarge)
-                                Text("Subtle phosphor scanline overlay", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
+                            Text("CRT Scanlines", style = MaterialTheme.typography.bodyLarge)
                         }
                         Switch(
                             checked = uiState.settings.crtScanlines,
@@ -512,28 +504,17 @@ fun MachineScreen(
 }
 
 @Composable
-private fun HardwareChip(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    value: String,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
+private fun SpecBadge(text: String, color: Color) {
     Surface(
-        shape = MaterialTheme.shapes.medium,
-        color = SlateCard,
-        border = BorderStroke(1.dp, HairlineBorder),
-        modifier = modifier
+        color = color.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.35f))
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(16.dp))
-                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Text(value, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.Bold)
-        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
     }
 }

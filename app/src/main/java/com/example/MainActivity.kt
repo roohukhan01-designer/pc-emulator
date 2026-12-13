@@ -5,6 +5,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -14,12 +16,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material.icons.outlined.DeveloperBoard
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.DeveloperBoard
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
@@ -45,10 +45,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.VmViewModel
 import com.example.ui.WorkstationTab
+import com.example.ui.screens.BinaryInspectionDialog
+import com.example.ui.screens.BootLoadingScreen
 import com.example.ui.screens.ConsoleScreen
 import com.example.ui.screens.DriveScreen
 import com.example.ui.screens.MachineScreen
-import com.example.ui.screens.StudioScreen
 import com.example.ui.theme.GunmetalSurface
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.PhosphorEmerald
@@ -83,23 +84,44 @@ fun PocketPcApp(
         }
     }
 
-    if (uiState.selectedTab != WorkstationTab.MACHINE) {
+    val inspection = uiState.inspectedBinary
+    if (inspection != null) {
+        BinaryInspectionDialog(
+            inspection = inspection,
+            onDismiss = viewModel::dismissInspection,
+            onRunIfCompatible = if (inspection.runnableInVm) {
+                {
+                    viewModel.dismissInspection()
+                    viewModel.launchProgram(inspection.fileName)
+                }
+            } else null
+        )
+    }
+
+    if (uiState.selectedTab != WorkstationTab.APPS) {
         BackHandler {
-            viewModel.selectTab(WorkstationTab.MACHINE)
+            viewModel.selectTab(WorkstationTab.APPS)
         }
     }
 
-    val navItems = listOf(
-        Triple(WorkstationTab.MACHINE, stringResource(R.string.nav_workstation), Icons.Rounded.DeveloperBoard to Icons.Outlined.DeveloperBoard),
-        Triple(WorkstationTab.CONSOLE, stringResource(R.string.nav_console), Icons.Rounded.Terminal to Icons.Outlined.Terminal),
-        Triple(WorkstationTab.DRIVE, stringResource(R.string.nav_drive), Icons.Rounded.Storage to Icons.Outlined.Storage),
-        Triple(WorkstationTab.STUDIO, stringResource(R.string.nav_studio), Icons.Rounded.Code to Icons.Outlined.Code)
-    )
+    Crossfade(
+        targetState = uiState.isBootLoading,
+        animationSpec = tween(durationMillis = 360),
+        label = "boot_crossfade"
+    ) { booting ->
+        if (booting) {
+            BootLoadingScreen()
+        } else {
+            val navItems = listOf(
+                Triple(WorkstationTab.APPS, stringResource(R.string.nav_apps), Icons.Rounded.Apps to Icons.Outlined.Apps),
+                Triple(WorkstationTab.MONITOR, stringResource(R.string.nav_monitor), Icons.Rounded.Terminal to Icons.Outlined.Terminal),
+                Triple(WorkstationTab.DRIVE, stringResource(R.string.nav_drive), Icons.Rounded.Storage to Icons.Outlined.Storage)
+            )
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 600.dp
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val isWide = maxWidth >= 600.dp
 
-        Scaffold(
+                Scaffold(
             containerColor = ObsidianBg,
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -171,49 +193,45 @@ fun PocketPcApp(
                 }
 
                 when (uiState.selectedTab) {
-                    WorkstationTab.MACHINE -> MachineScreen(
+                    WorkstationTab.APPS -> MachineScreen(
                         uiState = uiState,
-                        onTogglePower = viewModel::togglePower,
                         onColdReset = viewModel::bootOrResetVm,
-                        onOpenConsole = { viewModel.selectTab(WorkstationTab.CONSOLE) },
+                        onOpenMonitor = { viewModel.selectTab(WorkstationTab.MONITOR) },
                         onLaunchProgram = viewModel::launchProgram,
+                        onInspectProgram = viewModel::inspectBinaryFile,
+                        onInstallFromUri = viewModel::installFromUri,
                         onSetCpuSpeed = viewModel::setCpuSpeed,
                         onToggleScanlines = viewModel::setScanlines,
                         onToggleSpeaker = viewModel::setSpeaker,
                         modifier = Modifier.weight(1f)
                     )
-                    WorkstationTab.CONSOLE -> ConsoleScreen(
+                    WorkstationTab.MONITOR -> ConsoleScreen(
                         uiState = uiState,
                         onSendKey = viewModel::sendKey,
                         onSendChar = viewModel::sendChar,
                         onSendCommand = viewModel::sendDosCommand,
                         onTouchMouse = viewModel::updateTouchMouse,
                         onPauseResume = viewModel::pauseOrResume,
-                        onSingleStep = viewModel::singleStep,
+                        onStopProgram = viewModel::stopRunningProgram,
                         onColdReset = viewModel::bootOrResetVm,
-                        onToggleDebugger = viewModel::toggleDebugger,
                         onToggleInputDeck = viewModel::setGamepadDeck,
                         modifier = Modifier.weight(1f)
                     )
                     WorkstationTab.DRIVE -> DriveScreen(
                         uiState = uiState,
+                        onOpenFolder = viewModel::openFolder,
+                        onNavigateUp = viewModel::navigateUpFolder,
                         onLaunchFile = viewModel::launchProgram,
-                        onOpenInStudio = viewModel::openInStudio,
-                        onDeleteFile = viewModel::deleteDiskFile,
+                        onInspectFile = viewModel::inspectBinaryFile,
+                        onCreateFolder = viewModel::createFolder,
+                        onDeleteEntry = viewModel::deleteEntry,
                         onRestoreDefaults = viewModel::restoreBuiltinApps,
-                        onImportUri = viewModel::importFileFromUri,
-                        modifier = Modifier.weight(1f)
-                    )
-                    WorkstationTab.STUDIO -> StudioScreen(
-                        uiState = uiState,
-                        onSelectAsmFile = viewModel::openInStudio,
-                        onChangeFileName = viewModel::updateStudioFileName,
-                        onChangeSource = viewModel::updateStudioSource,
-                        onAssembleOnly = { viewModel.assembleStudioProgram(andRun = false) },
-                        onAssembleAndRun = { viewModel.assembleStudioProgram(andRun = true) },
+                        onInstallFromUri = viewModel::installFromUri,
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+        }
             }
         }
     }

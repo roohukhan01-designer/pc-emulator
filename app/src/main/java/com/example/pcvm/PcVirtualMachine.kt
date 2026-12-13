@@ -1,20 +1,28 @@
 package com.example.pcvm
 
-import com.example.pcvm.asm.AssembleResult
 import com.example.pcvm.asm.X86Assembler
 import com.example.pcvm.cpu.StepOutcome
 import com.example.pcvm.cpu.X86Cpu
+import com.example.pcvm.cpu32.VirtualMemory32
+import com.example.pcvm.cpu32.X86Cpu32
+import com.example.pcvm.dos.BinaryInspection
 import com.example.pcvm.dos.BinaryLoader
 import com.example.pcvm.dos.BuiltinPrograms
 import com.example.pcvm.dos.DosBiosKernel
+import com.example.pcvm.dos.ExecutableKind
+import com.example.pcvm.dos.LoadResult
 import com.example.pcvm.dos.VirtualDisk
 import com.example.pcvm.dos.VirtualFileEntry
+import com.example.pcvm.dos.ZipInstallResult
 import com.example.pcvm.hw.IoPorts
 import com.example.pcvm.hw.KeyboardController
 import com.example.pcvm.hw.MemoryBus
 import com.example.pcvm.hw.PcSpeaker
 import com.example.pcvm.hw.VgaAdapter
+import com.example.pcvm.pe32.Pe32Loader
+import com.example.pcvm.pe32.Win32Runtime
 import java.io.File
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -26,6 +34,11 @@ enum class VmPowerState {
     RUNNING_BINARY,
     PAUSED,
     HALTED_FAULT
+}
+
+enum class ActiveExecutionMode {
+    REAL_MODE_16,
+    WIN32_PE32
 }
 
 data class CpuRegistersSnapshot(
@@ -40,7 +53,8 @@ data class CpuRegistersSnapshot(
 
 /**
  * Full PC Virtual Machine integrating CPU, 1MB RAM, VGA Adapter, PIT/Ports,
- * PS/2 Keyboard, PC Speaker, Virtual C:\ Disk, DOS/BIOS Kernel, and DOS Shell.
+ * PS/2 Keyboard, PC Speaker, Hierarchical Virtual C:\ Disk, DOS/BIOS Kernel,
+ * .ZIP Package Installer, and PE/MZ Binary Inspector.
  */
 class PcVirtualMachine(diskDir: File) {
     val mem = MemoryBus()
@@ -51,6 +65,9 @@ class PcVirtualMachine(diskDir: File) {
     val cpu = X86Cpu(mem, ports)
     val disk = VirtualDisk(diskDir)
     val kernel = DosBiosKernel(mem, vga, keyboard, disk)
+    val mem32 = VirtualMemory32()
+    val cpu32 = X86Cpu32(mem32)
+    val win32 = Win32Runtime(mem32, vga, keyboard, disk)
     val assembler = X86Assembler()
 
     @Volatile
@@ -58,11 +75,15 @@ class PcVirtualMachine(diskDir: File) {
         private set
 
     @Volatile
+    var activeMode: ActiveExecutionMode = ActiveExecutionMode.REAL_MODE_16
+        private set
+
+    @Volatile
     var activeProgramName: String = "COMMAND.COM"
         private set
 
     @Volatile
-    var targetIps: Int = 250_000 // ~250k instructions/sec default
+    var targetIps: Int = 250_000
 
     @Volatile
     var statusMessage: String = "VM Powered Off"
@@ -70,6 +91,10 @@ class PcVirtualMachine(diskDir: File) {
 
     @Volatile
     var currentIps: Long = 0L
+        private set
+
+    @Volatile
+    var lastRejectedInspection: BinaryInspection? = null
         private set
 
     private var cpuThread: Thread? = null
@@ -82,6 +107,7 @@ class PcVirtualMachine(diskDir: File) {
 
     init {
         cpu.interceptor = kernel
+        cpu32.thunkHandler = win32
         mem.reset()
         vga.reset()
         ports.reset()
@@ -97,12 +123,14 @@ class PcVirtualMachine(diskDir: File) {
         keyboard.clear()
         kernel.reset()
         cpu.reset()
+        disk.resetCwd()
         speaker.start()
 
         shellLine.clear()
+        lastRejectedInspection = null
         activeProgramName = "COMMAND.COM"
         powerState = VmPowerState.DOS_SHELL
-        statusMessage = "Booted PocketPC DOS 5.0 Shell (640K Base RAM)"
+        statusMessage = "DOS 5.0 Ready (640K Base RAM)"
         printBootBanner()
         printPrompt()
         onStateChanged?.invoke()
@@ -112,20 +140,33 @@ class PcVirtualMachine(diskDir: File) {
         stopCpuThread()
         speaker.stop()
         kernel.closeAllFiles()
+        win32.closeAllFiles()
         powerState = VmPowerState.POWERED_OFF
         statusMessage = "System Powered Off"
         onStateChanged?.invoke()
     }
 
-    fun coldReset() {
-        powerOn()
+    fun coldReset() = powerOn()
+
+    fun forceStopToShell() {
+        if (powerState == VmPowerState.RUNNING_BINARY || powerState == VmPowerState.PAUSED || powerState == VmPowerState.HALTED_FAULT) {
+            stopCpuThread()
+            kernel.closeAllFiles()
+            win32.closeAllFiles()
+            activeMode = ActiveExecutionMode.REAL_MODE_16
+            returnToDosShell("Program terminated by user")
+        }
     }
 
     fun pauseOrResume() {
         when (powerState) {
             VmPowerState.RUNNING_BINARY -> {
                 powerState = VmPowerState.PAUSED
-                statusMessage = "CPU Paused at %04X:%04X".format(cpu.segs[X86Cpu.CS], cpu.ip)
+                statusMessage = if (activeMode == ActiveExecutionMode.WIN32_PE32) {
+                    "Paused at 0x%08X".format(cpu32.eip)
+                } else {
+                    "Paused at %04X:%04X".format(cpu.segs[X86Cpu.CS], cpu.ip)
+                }
                 onStateChanged?.invoke()
             }
             VmPowerState.PAUSED -> {
@@ -135,20 +176,6 @@ class PcVirtualMachine(diskDir: File) {
             }
             else -> {}
         }
-    }
-
-    fun singleStep() {
-        if (powerState != VmPowerState.PAUSED && powerState != VmPowerState.HALTED_FAULT) return
-        if (cpu.halted) return
-        val outcome = cpu.step()
-        statusMessage = "Stepped -> %04X:%04X (%s)".format(cpu.segs[X86Cpu.CS], cpu.ip, outcome.name)
-        if (outcome == StepOutcome.PROGRAM_EXIT || outcome == StepOutcome.HALTED) {
-            returnToDosShell("Program exited (code ${kernel.exitCode})")
-        } else if (outcome == StepOutcome.FAULT) {
-            powerState = VmPowerState.HALTED_FAULT
-            statusMessage = cpu.lastFault ?: "CPU Fault"
-        }
-        onStateChanged?.invoke()
     }
 
     fun setSpeakerEnabled(enabled: Boolean) {
@@ -181,26 +208,55 @@ class PcVirtualMachine(diskDir: File) {
         kernel.mouseButtons = buttons
     }
 
-    fun launchFile(fileName: String, args: String = ""): Boolean {
+    fun inspectFile(dosPath: String): BinaryInspection? {
+        val bytes = disk.readBytes(dosPath) ?: return null
+        return BinaryLoader.inspectBinary(dosPath, bytes)
+    }
+
+    fun installZipPackage(archiveName: String, input: InputStream): ZipInstallResult {
+        val res = disk.installZipArchive(archiveName, input)
+        onStateChanged?.invoke()
+        return res
+    }
+
+    fun clearRejectedInspection() {
+        lastRejectedInspection = null
+    }
+
+    fun launchFile(dosPath: String, args: String = ""): LoadResult {
         if (powerState == VmPowerState.POWERED_OFF) {
             powerOn()
         }
-        val clean = disk.sanitizeDosName(fileName)
-        if (clean.endsWith(".BAT")) {
-            val text = disk.readText(clean) ?: return false
+        val cleanPath = dosPath.trim()
+        val upper = cleanPath.uppercase()
+        if (upper.endsWith(".BAT")) {
+            val text = disk.readText(cleanPath)
+                ?: return LoadResult(false, "BAT", 0, 0, "Batch file not found: $cleanPath")
             for (line in text.lines()) {
                 val cmd = line.trim()
                 if (cmd.isNotEmpty() && !cmd.startsWith("@ECHO OFF", ignoreCase = true)) {
                     executeShellCommand(cmd.removePrefix("@"))
                 }
             }
-            return true
+            return LoadResult(true, "BAT", 0, 0, "Executed $cleanPath")
         }
 
-        val bytes = disk.readBytes(clean)
-        if (bytes == null) {
-            writeShellLine("Bad command or file name: $clean")
-            return false
+        val bytes = disk.readBytes(cleanPath)
+            ?: return LoadResult(false, "NONE", 0, 0, "File not found: $cleanPath")
+
+        // Switch DOS working directory to the executable's parent folder if nested
+        val resolved = disk.resolveFile(cleanPath)
+        val parentRel = resolved.parentFile?.let { disk.relativePathOf(it) } ?: ""
+        if (parentRel.isNotEmpty() && parentRel != ".") {
+            disk.changeDir("C:/$parentRel")
+        }
+
+        val inspection = BinaryLoader.inspectBinary(resolved.name, bytes)
+        if (!inspection.runnableInVm) {
+            lastRejectedInspection = inspection
+            statusMessage = inspection.kindLabel
+            onStateChanged?.invoke()
+            return LoadResult(false, inspection.kindLabel, 0, 0, inspection.summary, inspection)
         }
 
         stopCpuThread()
@@ -209,38 +265,40 @@ class PcVirtualMachine(diskDir: File) {
         ports.reset()
         keyboard.clear()
         kernel.reset()
+        win32.closeAllFiles()
 
-        val loadRes = BinaryLoader.loadExecutable(cpu, mem, clean, bytes, args)
-        if (!loadRes.ok) {
-            powerState = VmPowerState.DOS_SHELL
-            writeShellLine(loadRes.message)
-            printPrompt()
-            onStateChanged?.invoke()
-            return false
+        val loadRes = if (inspection.kind == ExecutableKind.WINDOWS_PE32) {
+            activeMode = ActiveExecutionMode.WIN32_PE32
+            writeShellLine("Loading 32-bit PE32 subsystem for ${resolved.name}...", 0x0B)
+            Pe32Loader.loadPe32(cpu32, mem32, win32, resolved.name, bytes, args, inspection)
+        } else {
+            activeMode = ActiveExecutionMode.REAL_MODE_16
+            BinaryLoader.loadExecutable(cpu, mem, resolved.name, bytes, args)
         }
 
-        activeProgramName = clean
+        if (!loadRes.ok) {
+            activeMode = ActiveExecutionMode.REAL_MODE_16
+            powerState = VmPowerState.DOS_SHELL
+            writeShellLine(loadRes.message, 0x0C)
+            printPrompt()
+            onStateChanged?.invoke()
+            return loadRes
+        }
+
+        lastRejectedInspection = null
+        activeProgramName = resolved.name
         powerState = VmPowerState.RUNNING_BINARY
         statusMessage = loadRes.message
         startCpuThread()
         onStateChanged?.invoke()
-        return true
+        return loadRes
     }
 
-    fun assembleSource(fileName: String, source: String): AssembleResult {
-        val asmName = disk.sanitizeDosName(
-            if (fileName.uppercase().endsWith(".ASM")) fileName else "$fileName.ASM"
-        )
-        disk.writeText(asmName, source)
-        val res = assembler.assemble(source)
-        if (res.ok) {
-            val comName = asmName.removeSuffix(".ASM") + ".COM"
-            disk.writeBytes(comName, res.bytes)
-        }
-        return res
-    }
+    fun listDiskFiles(relDir: String = disk.currentRelDir): List<VirtualFileEntry> =
+        disk.listFiles(relDir)
 
-    fun listDiskFiles(): List<VirtualFileEntry> = disk.listFiles()
+    fun listAllExecutables(): List<VirtualFileEntry> =
+        disk.listAllExecutables()
 
     fun snapshotRegisters(): CpuRegistersSnapshot = CpuRegistersSnapshot(
         ax = cpu.regs[X86Cpu.AX],
@@ -262,15 +320,6 @@ class PcVirtualMachine(diskDir: File) {
         ips = currentIps
     )
 
-    fun readMemorySlice(segment: Int, offset: Int, length: Int = 128): ByteArray {
-        val out = ByteArray(length)
-        val base = mem.physAddr(segment, offset)
-        for (i in 0 until length) {
-            out[i] = mem.read8(base + i).toByte()
-        }
-        return out
-    }
-
     private fun startCpuThread() {
         stopWorker = false
         cpuThread = thread(start = true, isDaemon = true, name = "PocketPC-x86-CPU") {
@@ -290,7 +339,7 @@ class PcVirtualMachine(diskDir: File) {
                 var stepsDone = 0
 
                 while (stepsDone < sliceTarget && !stopWorker && powerState == VmPowerState.RUNNING_BINARY) {
-                    outcome = cpu.step()
+                    outcome = if (activeMode == ActiveExecutionMode.WIN32_PE32) cpu32.step() else cpu.step()
                     stepsDone++
                     cyclesSinceSample++
                     if (outcome != StepOutcome.OK) break
@@ -307,12 +356,23 @@ class PcVirtualMachine(diskDir: File) {
                 when (outcome) {
                     StepOutcome.WAIT_FOR_KEY -> Thread.sleep(10)
                     StepOutcome.PROGRAM_EXIT, StepOutcome.HALTED -> {
-                        returnToDosShell("Program finished (exit code ${kernel.exitCode})")
+                        val code = if (activeMode == ActiveExecutionMode.WIN32_PE32) win32.exitCode else kernel.exitCode
+                        val prefix = if (activeMode == ActiveExecutionMode.WIN32_PE32) "Win32 program" else "Program"
+                        activeMode = ActiveExecutionMode.REAL_MODE_16
+                        returnToDosShell("$prefix finished (exit code $code)")
                         break
                     }
                     StepOutcome.FAULT -> {
+                        val faultMsg = if (activeMode == ActiveExecutionMode.WIN32_PE32) {
+                            cpu32.lastFault ?: "Win32 CPU Fault"
+                        } else {
+                            cpu.lastFault ?: "CPU Fault"
+                        }
+                        writeShellLine("")
+                        writeShellLine("[Stopped] $faultMsg", 0x0C)
+                        activeMode = ActiveExecutionMode.REAL_MODE_16
                         powerState = VmPowerState.HALTED_FAULT
-                        statusMessage = cpu.lastFault ?: "CPU Fault"
+                        statusMessage = faultMsg
                         onStateChanged?.invoke()
                         break
                     }
@@ -397,87 +457,65 @@ class PcVirtualMachine(diskDir: File) {
         val verb = parts[0].uppercase()
         val arg = if (parts.size > 1) parts[1].trim() else ""
 
-        when (verb) {
-            "HELP", "?" -> {
-                writeShellLine("PocketPC DOS 5.0 Built-in Commands:", 0x0B)
-                writeShellLine("  DIR          List files on C:\\", 0x07)
-                writeShellLine("  CLS          Clear screen", 0x07)
-                writeShellLine("  VER / MEM    Show OS version & RAM info", 0x07)
-                writeShellLine("  TYPE <file>  Display text or ASM file", 0x07)
-                writeShellLine("  ASM <file>   Assemble .ASM into .COM", 0x07)
-                writeShellLine("  DEL <file>   Delete file from C:\\", 0x07)
-                writeShellLine("  <PROGRAM>    Run .COM or .EXE (e.g. SNAKE, PONG, BRICK, PLASMA)", 0x0E)
+        when {
+            verb == "HELP" || verb == "?" -> {
+                writeShellLine("PocketPC MS-DOS Commands:", 0x0B)
+                writeShellLine("  DIR            List files & folders", 0x07)
+                writeShellLine("  CD <dir>       Change directory (CD .., CD \\)", 0x07)
+                writeShellLine("  MD / RD <dir>  Create or remove folder", 0x07)
+                writeShellLine("  CLS / VER      Clear screen / DOS version", 0x07)
+                writeShellLine("  TYPE <file>    View text file", 0x07)
+                writeShellLine("  DEL <file>     Delete file", 0x07)
+                writeShellLine("  <PROGRAM>      Launch .COM or 16-bit .EXE", 0x0E)
             }
-            "CLS" -> vga.setMode(0x03)
-            "VER" -> writeShellLine("PocketPC MS-DOS Compatible Kernel v5.0 (8086/80186 Real Mode)", 0x0A)
-            "MEM" -> {
-                writeShellLine("Conventional Memory : 640 KB (655,360 bytes)", 0x07)
-                writeShellLine("Extended Bus RAM    : 1,024 KB Linear Physical Space", 0x07)
-                writeShellLine("Video Adapter       : VGA Mode 03h (Text) / Mode 13h (320x200x256)", 0x07)
+            verb == "CLS" -> vga.setMode(0x03)
+            verb == "VER" -> writeShellLine("PocketPC MS-DOS 5.0 (8086/80186 Real Mode)", 0x0A)
+            verb == "MEM" -> {
+                writeShellLine("Conventional Memory : 640 KB", 0x07)
+                writeShellLine("Video Mode          : VGA 03h / Mode 13h (320x200x256)", 0x07)
             }
-            "DATE" -> {
-                val fmt = SimpleDateFormat("EEE MM-dd-yyyy", Locale.US).format(Date())
-                writeShellLine("Current date is $fmt", 0x07)
+            verb == "CD" || verb == "CHDIR" -> {
+                if (arg.isEmpty()) {
+                    writeShellLine(disk.currentDosPrompt().removeSuffix(">"), 0x07)
+                } else if (!disk.changeDir(arg)) {
+                    writeShellLine("Invalid directory: $arg", 0x0C)
+                }
             }
-            "TIME" -> {
-                val fmt = SimpleDateFormat("HH:mm:ss.SS", Locale.US).format(Date())
-                writeShellLine("Current time is $fmt", 0x07)
+            verb.startsWith("CD..") -> disk.changeDir("..")
+            verb == "MD" || verb == "MKDIR" -> {
+                if (arg.isEmpty() || !disk.makeDir(arg)) writeShellLine("Unable to create directory", 0x0C)
             }
-            "ECHO" -> writeShellLine(arg, 0x07)
-            "DIR" -> {
+            verb == "RD" || verb == "RMDIR" -> {
+                if (arg.isEmpty() || !disk.removeDir(arg)) writeShellLine("Unable to remove directory", 0x0C)
+            }
+            verb == "DATE" -> writeShellLine("Current date is ${SimpleDateFormat("EEE MM-dd-yyyy", Locale.US).format(Date())}", 0x07)
+            verb == "TIME" -> writeShellLine("Current time is ${SimpleDateFormat("HH:mm:ss.SS", Locale.US).format(Date())}", 0x07)
+            verb == "ECHO" -> writeShellLine(arg, 0x07)
+            verb == "DIR" -> {
                 val files = disk.listFiles()
-                writeShellLine(" Volume in drive C is POCKETPC", 0x0B)
-                writeShellLine(" Directory of C:\\", 0x0B)
+                writeShellLine(" Directory of ${disk.currentDosPrompt().removeSuffix(">")}", 0x0B)
                 var total = 0L
                 for (f in files) {
-                    total += f.sizeBytes
-                    val attr = if (f.isExecutable) 0x0E else 0x07
-                    writeShellLine(String.format(Locale.US, "  %-16s %,10d bytes", f.name, f.sizeBytes), attr)
-                }
-                writeShellLine(String.format(Locale.US, "  %d file(s), %,d bytes used", files.size, total), 0x0A)
-            }
-            "TYPE" -> {
-                if (arg.isEmpty()) {
-                    writeShellLine("Required parameter missing", 0x0C)
-                } else {
-                    val txt = disk.readText(arg)
-                    if (txt == null) {
-                        writeShellLine("File not found - $arg", 0x0C)
+                    if (f.isDirectory) {
+                        writeShellLine(String.format(Locale.US, "  %-16s <DIR>", f.name), 0x0B)
                     } else {
-                        for (line in txt.lines().take(40)) {
-                            writeShellLine(line, 0x07)
-                        }
+                        total += f.sizeBytes
+                        val attr = if (f.isExecutable) 0x0E else 0x07
+                        writeShellLine(String.format(Locale.US, "  %-16s %,10d bytes", f.name, f.sizeBytes), attr)
                     }
                 }
+                writeShellLine(String.format(Locale.US, "  %d item(s), %,d bytes", files.size, total), 0x0A)
             }
-            "DEL", "ERASE" -> {
-                if (arg.isEmpty()) {
-                    writeShellLine("Required parameter missing", 0x0C)
-                } else if (disk.deleteFile(arg)) {
-                    writeShellLine("Deleted $arg", 0x0A)
-                } else {
-                    writeShellLine("File not found - $arg", 0x0C)
-                }
+            verb == "TYPE" -> {
+                val txt = if (arg.isNotEmpty()) disk.readText(arg) else null
+                if (txt == null) writeShellLine("File not found - $arg", 0x0C)
+                else txt.lines().take(40).forEach { writeShellLine(it, 0x07) }
             }
-            "ASM" -> {
-                if (arg.isEmpty()) {
-                    writeShellLine("Usage: ASM <FILE.ASM>", 0x0C)
-                } else {
-                    val src = disk.readText(arg)
-                    if (src == null) {
-                        writeShellLine("Source not found - $arg", 0x0C)
-                    } else {
-                        val res = assembleSource(arg, src)
-                        if (res.ok) {
-                            val outName = disk.sanitizeDosName(arg).removeSuffix(".ASM") + ".COM"
-                            writeShellLine("Assembled $outName (${res.bytes.size} bytes) OK.", 0x0A)
-                        } else {
-                            res.errors.take(6).forEach { writeShellLine(it, 0x0C) }
-                        }
-                    }
-                }
+            verb == "DEL" || verb == "ERASE" -> {
+                if (arg.isNotEmpty() && disk.deleteFile(arg)) writeShellLine("Deleted $arg", 0x0A)
+                else writeShellLine("File not found - $arg", 0x0C)
             }
-            "RUN" -> {
+            verb == "RUN" -> {
                 if (arg.isNotEmpty()) launchExecutableByName(arg)
                 else writeShellLine("Usage: RUN <PROGRAM>", 0x0C)
             }
@@ -486,25 +524,27 @@ class PcVirtualMachine(diskDir: File) {
     }
 
     private fun launchExecutableByName(name: String, args: String = "") {
-        val upper = disk.sanitizeDosName(name)
-        val candidates = listOf(upper, "$upper.COM", "$upper.EXE", "$upper.BAT")
+        val candidates = listOf(name, "$name.COM", "$name.EXE", "$name.BAT")
         val match = candidates.firstOrNull { disk.exists(it) }
         if (match != null) {
-            launchFile(match, args)
+            val res = launchFile(match, args)
+            if (!res.ok) {
+                writeShellLine(res.message, 0x0C)
+            }
         } else {
             writeShellLine("Bad command or file name: $name", 0x0C)
         }
     }
 
     private fun printBootBanner() {
-        writeShellLine("PocketPC BIOS v1.04 - 8086/80186 Real-Mode Virtual Hardware", 0x0B)
-        writeShellLine("640 KB Conventional RAM OK | VGA 256-Color DAC | PIT Speaker OK", 0x07)
-        writeShellLine("Type HELP for commands, DIR for programs, or tap Quick Launch.", 0x0E)
+        writeShellLine("PocketPC DOS 5.0 Environment Ready", 0x0B)
+        writeShellLine("640 KB Base RAM | VGA 256-Color | Drive C:\\ Mounted", 0x07)
+        writeShellLine("Type DIR to list files, or launch apps from the Apps tab.", 0x0E)
         writeShellLine("")
     }
 
     private fun printPrompt() {
-        writeShellText("C:\\>", 0x0A)
+        writeShellText(disk.currentDosPrompt(), 0x0A)
     }
 
     private fun writeShellLine(line: String, attr: Int = 0x07) {

@@ -11,7 +11,8 @@ import java.util.Calendar
 
 /**
  * Emulates PC BIOS (INT 10h/16h/1Ah), Microsoft Mouse (INT 33h),
- * and MS-DOS 5.0 Kernel syscalls (INT 20h/21h) with real file handles on C:\.
+ * and MS-DOS 5.0 Kernel syscalls (INT 20h/21h) including directories,
+ * IOCTL, memory blocks, and file handles on VirtualDisk C:\.
  */
 class DosBiosKernel(
     private val mem: MemoryBus,
@@ -25,20 +26,20 @@ class DosBiosKernel(
 
     var onStdoutChar: ((Char) -> Unit)? = null
 
-    // Mouse state (virtual 640x200 space)
     @Volatile var mouseX: Int = 320
     @Volatile var mouseY: Int = 100
     @Volatile var mouseButtons: Int = 0
 
     private val openFiles = mutableMapOf<Int, RandomAccessFile>()
     private var nextHandle = 5
+    private var pspSeg = 0x1000
     private var dtaSeg = 0x1000
     private var dtaOff = 0x0080
+    private var nextFreeSegment = 0x3000
 
     private var findResults: List<VirtualFileEntry> = emptyList()
     private var findIndex = 0
 
-    // Buffered line input state for INT 21h AH=0Ah
     private var lineBufferActive = false
     private val lineInput = StringBuilder()
 
@@ -47,8 +48,10 @@ class DosBiosKernel(
     fun reset(pspSegment: Int = 0x1000) {
         closeAllFiles()
         exitCode = 0
+        pspSeg = pspSegment
         dtaSeg = pspSegment
         dtaOff = 0x0080
+        nextFreeSegment = 0x3000
         findResults = emptyList()
         findIndex = 0
         lineBufferActive = false
@@ -92,15 +95,10 @@ class DosBiosKernel(
         val al = cpu.getReg8(0)
         when (ah) {
             0x00 -> vga.setMode(al)
-            0x01 -> {
-                val ch = cpu.getReg8(5)
-                vga.cursorVisible = (ch and 0x20) == 0
-            }
+            0x01 -> vga.cursorVisible = (cpu.getReg8(5) and 0x20) == 0
             0x02 -> {
-                val dh = cpu.getReg8(6)
-                val dl = cpu.getReg8(2)
-                vga.cursorRow = dh.coerceIn(0, 24)
-                vga.cursorCol = dl.coerceIn(0, 79)
+                vga.cursorRow = cpu.getReg8(6).coerceIn(0, 24)
+                vga.cursorCol = cpu.getReg8(2).coerceIn(0, 79)
                 vga.syncBdaCursor()
                 mem.textDirty = true
             }
@@ -109,27 +107,23 @@ class DosBiosKernel(
                 cpu.setReg8(2, vga.cursorCol)
                 cpu.setReg16(X86Cpu.CX, 0x0607)
             }
-            0x05 -> { /* Active display page - page 0 */ }
-            0x06 -> {
-                vga.scrollUp(
-                    lines = al,
-                    attr = cpu.getReg8(7),
-                    top = cpu.getReg8(5).coerceIn(0, 24),
-                    left = cpu.getReg8(1).coerceIn(0, 79),
-                    bottom = cpu.getReg8(6).coerceIn(0, 24),
-                    right = cpu.getReg8(2).coerceIn(0, 79)
-                )
-            }
-            0x07 -> {
-                vga.scrollDown(
-                    lines = al,
-                    attr = cpu.getReg8(7),
-                    top = cpu.getReg8(5).coerceIn(0, 24),
-                    left = cpu.getReg8(1).coerceIn(0, 79),
-                    bottom = cpu.getReg8(6).coerceIn(0, 24),
-                    right = cpu.getReg8(2).coerceIn(0, 79)
-                )
-            }
+            0x05 -> {}
+            0x06 -> vga.scrollUp(
+                lines = al,
+                attr = cpu.getReg8(7),
+                top = cpu.getReg8(5).coerceIn(0, 24),
+                left = cpu.getReg8(1).coerceIn(0, 79),
+                bottom = cpu.getReg8(6).coerceIn(0, 24),
+                right = cpu.getReg8(2).coerceIn(0, 79)
+            )
+            0x07 -> vga.scrollDown(
+                lines = al,
+                attr = cpu.getReg8(7),
+                top = cpu.getReg8(5).coerceIn(0, 24),
+                left = cpu.getReg8(1).coerceIn(0, 79),
+                bottom = cpu.getReg8(6).coerceIn(0, 24),
+                right = cpu.getReg8(2).coerceIn(0, 79)
+            )
             0x08 -> {
                 val addr = 0xB8000 + (vga.cursorRow * 80 + vga.cursorCol) * 2
                 cpu.setReg8(0, mem.read8(addr))
@@ -138,7 +132,7 @@ class DosBiosKernel(
             0x09, 0x0A -> {
                 val count = cpu.getReg16(X86Cpu.CX)
                 val bl = cpu.getReg8(7)
-                var pos = vga.cursorRow * 80 + vga.cursorCol
+                val pos = vga.cursorRow * 80 + vga.cursorCol
                 for (i in 0 until count) {
                     val cell = 0xB8000 + ((pos + i) % (80 * 25)) * 2
                     mem.write8(cell, al)
@@ -146,24 +140,18 @@ class DosBiosKernel(
                 }
                 mem.textDirty = true
             }
-            0x0C -> {
-                if (vga.videoMode == 0x13) {
-                    val x = cpu.getReg16(X86Cpu.CX)
-                    val y = cpu.getReg16(X86Cpu.DX)
-                    if (x in 0 until 320 && y in 0 until 200) {
-                        mem.write8(0xA0000 + y * 320 + x, al)
-                    }
+            0x0C -> if (vga.videoMode == 0x13) {
+                val x = cpu.getReg16(X86Cpu.CX)
+                val y = cpu.getReg16(X86Cpu.DX)
+                if (x in 0 until 320 && y in 0 until 200) {
+                    mem.write8(0xA0000 + y * 320 + x, al)
                 }
             }
-            0x0D -> {
-                if (vga.videoMode == 0x13) {
-                    val x = cpu.getReg16(X86Cpu.CX)
-                    val y = cpu.getReg16(X86Cpu.DX)
-                    val c = if (x in 0 until 320 && y in 0 until 200) {
-                        mem.read8(0xA0000 + y * 320 + x)
-                    } else 0
-                    cpu.setReg8(0, c)
-                }
+            0x0D -> if (vga.videoMode == 0x13) {
+                val x = cpu.getReg16(X86Cpu.CX)
+                val y = cpu.getReg16(X86Cpu.DX)
+                val c = if (x in 0 until 320 && y in 0 until 200) mem.read8(0xA0000 + y * 320 + x) else 0
+                cpu.setReg8(0, c)
             }
             0x0E -> {
                 val bl = cpu.getReg8(7)
@@ -174,28 +162,26 @@ class DosBiosKernel(
                 cpu.setReg8(4, if (vga.videoMode == 0x13) 40 else 80)
                 cpu.setReg8(7, 0)
             }
-            0x10 -> {
-                when (al) {
-                    0x10 -> { // Set individual DAC register BX = index, DH=R, CH=G, CL=B
-                        val bx = cpu.getReg16(X86Cpu.BX) and 0xFF
-                        vga.writeDacWriteIndex(bx)
-                        vga.writeDacData(cpu.getReg8(6))
-                        vga.writeDacData(cpu.getReg8(5))
-                        vga.writeDacData(cpu.getReg8(1))
-                    }
-                    0x12 -> { // Set block of DAC registers ES:DX, BX=start, CX=count
-                        val start = cpu.getReg16(X86Cpu.BX) and 0xFF
-                        val count = cpu.getReg16(X86Cpu.CX)
-                        val es = cpu.segs[X86Cpu.ES]
-                        val dx = cpu.getReg16(X86Cpu.DX)
-                        vga.writeDacWriteIndex(start)
-                        for (i in 0 until count * 3) {
-                            vga.writeDacData(mem.read8(es, (dx + i) and 0xFFFF))
-                        }
+            0x10 -> when (al) {
+                0x10 -> {
+                    val bx = cpu.getReg16(X86Cpu.BX) and 0xFF
+                    vga.writeDacWriteIndex(bx)
+                    vga.writeDacData(cpu.getReg8(6))
+                    vga.writeDacData(cpu.getReg8(5))
+                    vga.writeDacData(cpu.getReg8(1))
+                }
+                0x12 -> {
+                    val start = cpu.getReg16(X86Cpu.BX) and 0xFF
+                    val count = cpu.getReg16(X86Cpu.CX)
+                    val es = cpu.segs[X86Cpu.ES]
+                    val dx = cpu.getReg16(X86Cpu.DX)
+                    vga.writeDacWriteIndex(start)
+                    for (i in 0 until count * 3) {
+                        vga.writeDacData(mem.read8(es, (dx + i) and 0xFFFF))
                     }
                 }
             }
-            0x13 -> { // Write string ES:BP
+            0x13 -> {
                 val len = cpu.getReg16(X86Cpu.CX)
                 val row = cpu.getReg8(6).coerceIn(0, 24)
                 val col = cpu.getReg8(2).coerceIn(0, 79)
@@ -287,17 +273,17 @@ class DosBiosKernel(
         val dx = cpu.getReg16(X86Cpu.DX)
 
         when (ah) {
-            0x01 -> { // Read char with echo
+            0x01 -> {
                 val k = keyboard.pollKey() ?: return IntOutcome.WAIT_FOR_KEY
                 outChar(k.ascii)
                 cpu.setReg8(0, k.ascii)
             }
-            0x02 -> { // Write char DL
+            0x02 -> {
                 val ch = cpu.getReg8(2)
                 outChar(ch)
                 cpu.setReg8(0, ch)
             }
-            0x06 -> { // Direct console I/O
+            0x06 -> {
                 val dl = cpu.getReg8(2)
                 if (dl == 0xFF) {
                     val k = keyboard.pollKey()
@@ -313,11 +299,11 @@ class DosBiosKernel(
                     cpu.setReg8(0, dl)
                 }
             }
-            0x07, 0x08 -> { // Read char without echo
+            0x07, 0x08 -> {
                 val k = keyboard.pollKey() ?: return IntOutcome.WAIT_FOR_KEY
                 cpu.setReg8(0, k.ascii)
             }
-            0x09 -> { // Print '$'-terminated string at DS:DX
+            0x09 -> {
                 var offset = dx
                 var safety = 0
                 while (safety++ < 4096) {
@@ -327,7 +313,7 @@ class DosBiosKernel(
                     offset = (offset + 1) and 0xFFFF
                 }
             }
-            0x0A -> { // Buffered input at DS:DX
+            0x0A -> {
                 val maxLen = mem.read8(ds, dx).coerceAtLeast(1)
                 if (!lineBufferActive) {
                     lineBufferActive = true
@@ -343,66 +329,74 @@ class DosBiosKernel(
                                 mem.write8(ds, (dx + 2 + i) and 0xFFFF, lineInput[i].code)
                             }
                             mem.write8(ds, (dx + 2 + len) and 0xFFFF, 0x0D)
-                            outChar(0x0D)
-                            outChar(0x0A)
+                            outChar(0x0D); outChar(0x0A)
                             lineBufferActive = false
                             lineInput.clear()
                             break
                         }
-                        0x08 -> {
-                            if (lineInput.isNotEmpty()) {
-                                lineInput.deleteCharAt(lineInput.length - 1)
-                                outChar(0x08); outChar(' '.code); outChar(0x08)
-                            }
+                        0x08 -> if (lineInput.isNotEmpty()) {
+                            lineInput.deleteCharAt(lineInput.length - 1)
+                            outChar(0x08); outChar(' '.code); outChar(0x08)
                         }
-                        else -> {
-                            if (k.ascii >= 0x20 && lineInput.length < maxLen - 1) {
-                                lineInput.append(k.ascii.toChar())
-                                outChar(k.ascii)
-                            }
+                        else -> if (k.ascii >= 0x20 && lineInput.length < maxLen - 1) {
+                            lineInput.append(k.ascii.toChar())
+                            outChar(k.ascii)
                         }
                     }
                 }
             }
-            0x0B -> { // Check stdin status
-                cpu.setReg8(0, if (keyboard.hasKey()) 0xFF else 0x00)
-            }
-            0x19 -> cpu.setReg8(0, 2) // Current drive C: (0=A, 1=B, 2=C)
-            0x1A -> { // Set DTA
-                dtaSeg = ds
-                dtaOff = dx
-            }
-            0x25 -> { // Set interrupt vector
+            0x0B -> cpu.setReg8(0, if (keyboard.hasKey()) 0xFF else 0x00)
+            0x19 -> cpu.setReg8(0, 2) // Drive C:
+            0x1A -> { dtaSeg = ds; dtaOff = dx }
+            0x25 -> {
                 val vecAddr = al * 4
                 mem.write16(vecAddr, dx)
                 mem.write16(vecAddr + 2, ds)
             }
-            0x2A -> { // Get date
+            0x2A -> {
                 val cal = Calendar.getInstance()
                 cpu.setReg16(X86Cpu.CX, cal.get(Calendar.YEAR))
                 cpu.setReg8(6, cal.get(Calendar.MONTH) + 1)
                 cpu.setReg8(2, cal.get(Calendar.DAY_OF_MONTH))
                 cpu.setReg8(0, cal.get(Calendar.DAY_OF_WEEK) - 1)
             }
-            0x2C -> { // Get time
+            0x2C -> {
                 val cal = Calendar.getInstance()
                 cpu.setReg8(5, cal.get(Calendar.HOUR_OF_DAY))
                 cpu.setReg8(1, cal.get(Calendar.MINUTE))
                 cpu.setReg8(6, cal.get(Calendar.SECOND))
                 cpu.setReg8(2, cal.get(Calendar.MILLISECOND) / 10)
             }
-            0x30 -> { // Get DOS version 5.0
+            0x30 -> {
                 cpu.setReg8(0, 5)
                 cpu.setReg8(4, 0)
                 cpu.setReg16(X86Cpu.BX, 0)
                 cpu.setReg16(X86Cpu.CX, 0)
             }
-            0x35 -> { // Get interrupt vector
+            0x33 -> { // Ctrl-Break check
+                if (al == 0x00) cpu.setReg8(2, 0)
+            }
+            0x35 -> {
                 val vecAddr = al * 4
                 cpu.setReg16(X86Cpu.BX, mem.read16(vecAddr))
                 cpu.segs[X86Cpu.ES] = mem.read16(vecAddr + 2)
             }
-            0x3C -> { // Create file
+            0x39 -> { // MKDIR
+                val ok = disk.makeDir(mem.readStringZ(ds, dx))
+                cpu.setFlag(X86Cpu.FLAG_CF, !ok)
+                if (!ok) cpu.setReg16(X86Cpu.AX, 5)
+            }
+            0x3A -> { // RMDIR
+                val ok = disk.removeDir(mem.readStringZ(ds, dx))
+                cpu.setFlag(X86Cpu.FLAG_CF, !ok)
+                if (!ok) cpu.setReg16(X86Cpu.AX, 5)
+            }
+            0x3B -> { // CHDIR
+                val ok = disk.changeDir(mem.readStringZ(ds, dx))
+                cpu.setFlag(X86Cpu.FLAG_CF, !ok)
+                if (!ok) cpu.setReg16(X86Cpu.AX, 3)
+            }
+            0x3C -> {
                 val name = mem.readStringZ(ds, dx)
                 val raf = disk.openRandomAccess(name, createIfMissing = true)
                 if (raf == null) {
@@ -416,7 +410,7 @@ class DosBiosKernel(
                     cpu.setReg16(X86Cpu.AX, h)
                 }
             }
-            0x3D -> { // Open file
+            0x3D -> {
                 val name = mem.readStringZ(ds, dx)
                 val raf = disk.openRandomAccess(name, createIfMissing = false)
                 if (raf == null) {
@@ -429,7 +423,7 @@ class DosBiosKernel(
                     cpu.setReg16(X86Cpu.AX, h)
                 }
             }
-            0x3E -> { // Close file
+            0x3E -> {
                 val handle = cpu.getReg16(X86Cpu.BX)
                 val raf = openFiles.remove(handle)
                 if (raf != null) {
@@ -440,7 +434,7 @@ class DosBiosKernel(
                     cpu.setReg16(X86Cpu.AX, 6)
                 }
             }
-            0x3F -> { // Read file
+            0x3F -> {
                 val handle = cpu.getReg16(X86Cpu.BX)
                 val count = cpu.getReg16(X86Cpu.CX)
                 val raf = openFiles[handle]
@@ -457,7 +451,7 @@ class DosBiosKernel(
                     cpu.setReg16(X86Cpu.AX, read)
                 }
             }
-            0x40 -> { // Write file / stdout
+            0x40 -> {
                 val handle = cpu.getReg16(X86Cpu.BX)
                 val count = cpu.getReg16(X86Cpu.CX)
                 if (handle == 1 || handle == 2) {
@@ -481,13 +475,12 @@ class DosBiosKernel(
                     }
                 }
             }
-            0x41 -> { // Delete file
-                val name = mem.readStringZ(ds, dx)
-                val ok = disk.deleteFile(name)
+            0x41 -> {
+                val ok = disk.deleteFile(mem.readStringZ(ds, dx))
                 cpu.setFlag(X86Cpu.FLAG_CF, !ok)
                 if (!ok) cpu.setReg16(X86Cpu.AX, 2)
             }
-            0x42 -> { // Seek
+            0x42 -> {
                 val handle = cpu.getReg16(X86Cpu.BX)
                 val raf = openFiles[handle]
                 if (raf == null) {
@@ -507,24 +500,66 @@ class DosBiosKernel(
                     cpu.setReg16(X86Cpu.DX, ((pos ushr 16) and 0xFFFF).toInt())
                 }
             }
-            0x4C -> { // Exit with return code AL
+            0x44 -> { // IOCTL Get Device Info
+                val handle = cpu.getReg16(X86Cpu.BX)
+                if (al == 0x00) {
+                    if (handle in 0..2) {
+                        cpu.setReg16(X86Cpu.DX, 0x80D3) // Console character device
+                        cpu.setFlag(X86Cpu.FLAG_CF, false)
+                    } else if (openFiles.containsKey(handle)) {
+                        cpu.setReg16(X86Cpu.DX, 0x0002) // Regular file on C:
+                        cpu.setFlag(X86Cpu.FLAG_CF, false)
+                    } else {
+                        cpu.setFlag(X86Cpu.FLAG_CF, true)
+                        cpu.setReg16(X86Cpu.AX, 6)
+                    }
+                } else {
+                    cpu.setFlag(X86Cpu.FLAG_CF, false)
+                }
+            }
+            0x47 -> { // Get Current Directory into DS:SI (64 bytes ASCIIZ)
+                val si = cpu.getReg16(X86Cpu.SI)
+                val pathBytes = disk.currentDosPath().take(63).toByteArray(Charsets.US_ASCII)
+                for (i in pathBytes.indices) {
+                    mem.write8(ds, (si + i) and 0xFFFF, pathBytes[i].toInt() and 0xFF)
+                }
+                mem.write8(ds, (si + pathBytes.size) and 0xFFFF, 0)
+                cpu.setFlag(X86Cpu.FLAG_CF, false)
+            }
+            0x48 -> { // Allocate memory block BX paragraphs
+                val paras = cpu.getReg16(X86Cpu.BX)
+                if (nextFreeSegment + paras <= 0x9FFF) {
+                    val seg = nextFreeSegment
+                    nextFreeSegment += paras
+                    cpu.setReg16(X86Cpu.AX, seg)
+                    cpu.setFlag(X86Cpu.FLAG_CF, false)
+                } else {
+                    cpu.setReg16(X86Cpu.AX, 8)
+                    cpu.setReg16(X86Cpu.BX, (0x9FFF - nextFreeSegment).coerceAtLeast(0))
+                    cpu.setFlag(X86Cpu.FLAG_CF, true)
+                }
+            }
+            0x49, 0x4A -> { // Free / Resize memory block
+                cpu.setFlag(X86Cpu.FLAG_CF, false)
+            }
+            0x4C -> {
                 exitCode = al
                 closeAllFiles()
                 return IntOutcome.PROGRAM_EXIT
             }
-            0x4E -> { // FindFirst
+            0x4E -> {
                 val pattern = mem.readStringZ(ds, dx)
-                val regex = wildcardToRegex(disk.sanitizeDosName(pattern).ifEmpty { "*.*" })
+                val fileOnly = pattern.replace('\\', '/').substringAfterLast('/').ifEmpty { "*.*" }
+                val regex = wildcardToRegex(fileOnly)
                 findResults = disk.listFiles().filter { regex.matches(it.name.uppercase()) }
                 findIndex = 0
                 writeFindEntryToDta(cpu)
             }
-            0x4F -> { // FindNext
-                writeFindEntryToDta(cpu)
+            0x4F -> writeFindEntryToDta(cpu)
+            0x51, 0x62 -> { // Get PSP segment
+                cpu.setReg16(X86Cpu.BX, pspSeg)
             }
-            else -> {
-                cpu.setFlag(X86Cpu.FLAG_CF, false)
-            }
+            else -> cpu.setFlag(X86Cpu.FLAG_CF, false)
         }
         return IntOutcome.HANDLED
     }
@@ -532,13 +567,13 @@ class DosBiosKernel(
     private fun writeFindEntryToDta(cpu: X86Cpu) {
         if (findIndex >= findResults.size) {
             cpu.setFlag(X86Cpu.FLAG_CF, true)
-            cpu.setReg16(X86Cpu.AX, 18) // No more files
+            cpu.setReg16(X86Cpu.AX, 18)
             return
         }
         val entry = findResults[findIndex++]
         val base = mem.physAddr(dtaSeg, dtaOff)
         for (i in 0 until 43) mem.write8(base + i, 0)
-        mem.write8(base + 0x15, 0x20) // Archive attribute
+        mem.write8(base + 0x15, if (entry.isDirectory) 0x10 else 0x20)
         val sz = entry.sizeBytes.toInt()
         mem.write16(base + 0x1A, sz and 0xFFFF)
         mem.write16(base + 0x1C, (sz ushr 16) and 0xFFFF)

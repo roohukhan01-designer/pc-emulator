@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -14,12 +13,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -28,7 +27,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -36,7 +34,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -66,13 +64,16 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.pcvm.ActiveExecutionMode
 import com.example.pcvm.VmPowerState
 import com.example.pcvm.hw.KeyboardController
 import com.example.ui.VmUiState
 import com.example.ui.theme.AmberDiag
+import com.example.ui.theme.CrimsonFault
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.HairlineBorder
 import com.example.ui.theme.ObsidianBg
@@ -88,14 +89,17 @@ fun ConsoleScreen(
     onSendCommand: (String) -> Unit,
     onTouchMouse: (Float, Float, Boolean) -> Unit,
     onPauseResume: () -> Unit,
-    onSingleStep: () -> Unit,
+    onStopProgram: () -> Unit,
     onColdReset: () -> Unit,
-    onToggleDebugger: () -> Unit,
     onToggleInputDeck: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var commandText by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
+
+    val isProgramActive = uiState.powerState == VmPowerState.RUNNING_BINARY ||
+        uiState.powerState == VmPowerState.PAUSED ||
+        uiState.powerState == VmPowerState.HALTED_FAULT
 
     Column(
         modifier = modifier
@@ -103,7 +107,7 @@ fun ConsoleScreen(
             .background(ObsidianBg)
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown) {
-                    val handled = when (ev.key) {
+                    when (ev.key) {
                         Key.DirectionUp -> { onSendKey(0, KeyboardController.SCAN_UP); true }
                         Key.DirectionDown -> { onSendKey(0, KeyboardController.SCAN_DOWN); true }
                         Key.DirectionLeft -> { onSendKey(0, KeyboardController.SCAN_LEFT); true }
@@ -120,14 +124,13 @@ fun ConsoleScreen(
                             } else false
                         }
                     }
-                    handled
                 } else false
             }
             .verticalScroll(scrollState)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Telemetry & Hardware Controls Strip
+        // Monitor Status & Controls Bar
         Surface(
             shape = MaterialTheme.shapes.medium,
             color = SlateCard,
@@ -137,29 +140,41 @@ fun ConsoleScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
                             text = uiState.activeProgram,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.titleMedium,
                             color = PhosphorEmerald,
-                            fontWeight = FontWeight.Bold
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = if (uiState.registers.videoMode == 0x13) "320x200x256" else "80x25 TEXT",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CyberCyan
-                        )
+                        val modeLabel = if (uiState.activeMode == ActiveExecutionMode.WIN32_PE32) "WIN32 PE32" else "DOS 16-BIT"
+                        Surface(
+                            color = CyberCyan.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = modeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyberCyan,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                     Text(
-                        text = if (uiState.registers.ips > 0) "${uiState.registers.ips / 1000}k IPS • ${uiState.statusMessage}" else uiState.statusMessage,
+                        text = uiState.statusMessage,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -171,28 +186,22 @@ fun ConsoleScreen(
                         ) {
                             Icon(
                                 if (uiState.powerState == VmPowerState.PAUSED) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                                contentDescription = "Pause or Resume CPU",
+                                contentDescription = "Pause or Resume",
                                 tint = AmberDiag
                             )
                         }
                     }
-                    if (uiState.powerState == VmPowerState.PAUSED || uiState.powerState == VmPowerState.HALTED_FAULT) {
+                    if (isProgramActive) {
                         IconButton(
-                            onClick = onSingleStep,
-                            modifier = Modifier.testTag("vm_step_button")
+                            onClick = onStopProgram,
+                            modifier = Modifier.testTag("vm_stop_program_button")
                         ) {
-                            Icon(Icons.Rounded.SkipNext, contentDescription = "Single Step Instruction", tint = CyberCyan)
+                            Icon(
+                                Icons.Rounded.Stop,
+                                contentDescription = "Stop Running Program",
+                                tint = CrimsonFault
+                            )
                         }
-                    }
-                    IconButton(
-                        onClick = onToggleDebugger,
-                        modifier = Modifier.testTag("toggle_debugger_button")
-                    ) {
-                        Icon(
-                            Icons.Rounded.BugReport,
-                            contentDescription = "Toggle CPU Debugger",
-                            tint = if (uiState.showDebugger) PhosphorEmerald else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                     IconButton(
                         onClick = { onToggleInputDeck(!uiState.settings.showGamepadDeck) },
@@ -200,7 +209,7 @@ fun ConsoleScreen(
                     ) {
                         Icon(
                             if (uiState.settings.showGamepadDeck) Icons.Rounded.Keyboard else Icons.Rounded.Gamepad,
-                            contentDescription = "Switch Gamepad or Keyboard Deck",
+                            contentDescription = "Switch Gamepad or Keyboard",
                             tint = CyberCyan
                         )
                     }
@@ -208,109 +217,92 @@ fun ConsoleScreen(
                         onClick = onColdReset,
                         modifier = Modifier.testTag("console_reset_button")
                     ) {
-                        Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset Machine", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset PC", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
         }
 
-        // Authentic VGA CRT/LCD Monitor Bezel
+        // Authentic PC Monitor Bezel
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = Color(0xFF06080C),
+            color = Color(0xFF06090F),
             border = BorderStroke(2.dp, SlateCardElevated),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(8.dp)
-                    .aspectRatio(1.6f) // Authentic 4:2.5 (16:10) VGA 640x400 / 320x200 aspect
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color.Black)
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onPress = { offset ->
-                                val nx = offset.x / size.width.coerceAtLeast(1)
-                                val ny = offset.y / size.height.coerceAtLeast(1)
-                                onTouchMouse(nx, ny, true)
-                                tryAwaitRelease()
-                                onTouchMouse(nx, ny, false)
-                            }
-                        )
-                    }
-            ) {
-                val bmp = uiState.frameBitmap
-                val tick = uiState.frameTick
-                val scanlines = uiState.settings.crtScanlines
-                Canvas(
+            Column(modifier = Modifier.padding(8.dp)) {
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("vga_monitor_canvas")
-                ) {
-                    // Read tick so Canvas updates every rendered frame
-                    if (tick >= 0 && bmp != null) {
-                        drawImage(
-                            image = bmp,
-                            dstOffset = IntOffset.Zero,
-                            dstSize = IntSize(size.width.toInt(), size.height.toInt()),
-                            filterQuality = FilterQuality.None
-                        )
-                    }
-                    if (scanlines) {
-                        val step = 4f
-                        var y = 0f
-                        while (y < size.height) {
-                            drawLine(
-                                color = Color.Black.copy(alpha = 0.18f),
-                                start = Offset(0f, y),
-                                end = Offset(size.width, y),
-                                strokeWidth = 1f
+                        .fillMaxWidth()
+                        .aspectRatio(1.6f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = { offset ->
+                                    val nx = offset.x / size.width.coerceAtLeast(1)
+                                    val ny = offset.y / size.height.coerceAtLeast(1)
+                                    onTouchMouse(nx, ny, true)
+                                    tryAwaitRelease()
+                                    onTouchMouse(nx, ny, false)
+                                }
                             )
-                            y += step
+                        }
+                ) {
+                    val bmp = uiState.frameBitmap
+                    val tick = uiState.frameTick
+                    val scanlines = uiState.settings.crtScanlines
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("vga_monitor_canvas")
+                    ) {
+                        if (tick >= 0 && bmp != null) {
+                            drawImage(
+                                image = bmp,
+                                dstOffset = IntOffset.Zero,
+                                dstSize = IntSize(size.width.toInt(), size.height.toInt()),
+                                filterQuality = FilterQuality.None
+                            )
+                        }
+                        if (scanlines) {
+                            var y = 0f
+                            while (y < size.height) {
+                                drawLine(
+                                    color = Color.Black.copy(alpha = 0.16f),
+                                    start = Offset(0f, y),
+                                    end = Offset(size.width, y),
+                                    strokeWidth = 1f
+                                )
+                                y += 4f
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        // Collapsible Live x86 Register & Memory Hex Inspector
-        AnimatedVisibility(visible = uiState.showDebugger) {
-            val r = uiState.registers
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = SlateCard,
-                border = BorderStroke(1.dp, PhosphorEmerald.copy(alpha = 0.4f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("debugger_panel")
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                // Monitor hardware LED strip
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp, start = 4.dp, end = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        "8086/186 CPU Registers & Flags (Cycles: ${r.totalCycles})",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = PhosphorEmerald
-                    )
-                    Text(
-                        text = "AX:%04X  BX:%04X  CX:%04X  DX:%04X\nSI:%04X  DI:%04X  BP:%04X  SP:%04X\nCS:%04X  DS:%04X  ES:%04X  SS:%04X  IP:%04X  FL:%04X"
-                            .format(r.ax, r.bx, r.cx, r.dx, r.si, r.di, r.bp, r.sp, r.cs, r.ds, r.es, r.ss, r.ip, r.flags),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text("Memory @ CS:IP", style = MaterialTheme.typography.labelSmall, color = CyberCyan)
-                    Text(
-                        text = uiState.memoryDump,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text("VGA CRT DISPLAY", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        LedIndicator("PWR", PhosphorEmerald)
+                        LedIndicator(
+                            label = "CPU",
+                            color = if (uiState.powerState == VmPowerState.RUNNING_BINARY) CyberCyan else AmberDiag
+                        )
+                    }
                 }
             }
         }
 
-        // DOS Command Bar (active in DOS Shell)
         if (uiState.powerState == VmPowerState.DOS_SHELL) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -320,7 +312,7 @@ fun ConsoleScreen(
                 OutlinedTextField(
                     value = commandText,
                     onValueChange = { commandText = it },
-                    placeholder = { Text("Enter DOS command (e.g. DIR, SNAKE, PONG, HELP)") },
+                    placeholder = { Text("Type command (DIR, CD, SNAKE, PONG...)") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.labelMedium,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -354,17 +346,42 @@ fun ConsoleScreen(
                         .testTag("dos_command_send"),
                     colors = ButtonDefaults.buttonColors(containerColor = PhosphorEmerald, contentColor = ObsidianBg)
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Run DOS Command")
+                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send Command")
+                }
+            }
+
+            // Quick DOS Command Shortcuts
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("DIR", "CLS", "VER", "HELP").forEach { cmd ->
+                    ActionPillKey(cmd, CyberCyan, "quick_$cmd", Modifier.weight(1f)) {
+                        onSendCommand(cmd)
+                    }
                 }
             }
         }
 
-        // Tactile Virtual Input Deck (Gamepad D-Pad OR Compact PC Keyboard)
         if (uiState.settings.showGamepadDeck) {
             GamepadControlDeck(onSendKey = onSendKey)
         } else {
             CompactPcKeyboardDeck(onSendKey = onSendKey, onSendChar = onSendChar)
         }
+    }
+}
+
+@Composable
+private fun LedIndicator(label: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = color)
     }
 }
 
@@ -385,44 +402,26 @@ private fun GamepadControlDeck(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // D-Pad Cluster
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                PadKeyButton(
-                    label = null,
-                    icon = Icons.Rounded.KeyboardArrowUp,
-                    contentDesc = "Up Arrow",
-                    tag = "dpad_up",
-                    onClick = { onSendKey(0, KeyboardController.SCAN_UP) }
-                )
+                PadKeyButton(Icons.Rounded.KeyboardArrowUp, "Up", "dpad_up") {
+                    onSendKey(0, KeyboardController.SCAN_UP)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PadKeyButton(
-                        label = null,
-                        icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                        contentDesc = "Left Arrow",
-                        tag = "dpad_left",
-                        onClick = { onSendKey(0, KeyboardController.SCAN_LEFT) }
-                    )
-                    PadKeyButton(
-                        label = null,
-                        icon = Icons.Rounded.KeyboardArrowDown,
-                        contentDesc = "Down Arrow",
-                        tag = "dpad_down",
-                        onClick = { onSendKey(0, KeyboardController.SCAN_DOWN) }
-                    )
-                    PadKeyButton(
-                        label = null,
-                        icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                        contentDesc = "Right Arrow",
-                        tag = "dpad_right",
-                        onClick = { onSendKey(0, KeyboardController.SCAN_RIGHT) }
-                    )
+                    PadKeyButton(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Left", "dpad_left") {
+                        onSendKey(0, KeyboardController.SCAN_LEFT)
+                    }
+                    PadKeyButton(Icons.Rounded.KeyboardArrowDown, "Down", "dpad_down") {
+                        onSendKey(0, KeyboardController.SCAN_DOWN)
+                    }
+                    PadKeyButton(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Right", "dpad_right") {
+                        onSendKey(0, KeyboardController.SCAN_RIGHT)
+                    }
                 }
             }
 
-            // Action & System Keys
             Column(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -499,8 +498,7 @@ private fun CompactPcKeyboardDeck(
 
 @Composable
 private fun PadKeyButton(
-    label: String?,
-    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDesc: String,
     tag: String,
     onClick: () -> Unit
@@ -515,11 +513,7 @@ private fun PadKeyButton(
             .testTag(tag)
     ) {
         Box(contentAlignment = Alignment.Center) {
-            if (icon != null) {
-                Icon(icon, contentDescription = contentDesc, tint = PhosphorEmerald)
-            } else if (label != null) {
-                Text(label, style = MaterialTheme.typography.labelMedium)
-            }
+            Icon(icon, contentDescription = contentDesc, tint = PhosphorEmerald)
         }
     }
 }
@@ -536,11 +530,11 @@ private fun ActionPillKey(
         onClick = onClick,
         shape = RoundedCornerShape(10.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = accent.copy(alpha = 0.18f),
+            containerColor = accent.copy(alpha = 0.16f),
             contentColor = accent
         ),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
-        contentPadding = PaddingValues(horizontal = 12.dp),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+        contentPadding = PaddingValues(horizontal = 10.dp),
         modifier = modifier
             .heightIn(min = 48.dp)
             .testTag(tag)
