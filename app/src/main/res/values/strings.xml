@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">PocketPC</string>
+    <string name="nav_workstation">Machine</string>
+    <string name="nav_console">Console</string>
+    <string name="nav_drive">Drive C:</string>
+    <string name="nav_studio">x86 Studio</string>
+    <string name="action_boot_vm">Boot PC</string>
+    <string name="action_reset_vm">Cold Reset</string>
+    <string name="action_import_bin">Import Binary</string>
+    <string name="action_assemble_run">Assemble &amp; Run</string>
+</resources>

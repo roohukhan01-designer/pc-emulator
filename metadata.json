@@ -1,0 +1,6 @@
+{
+  "name": "PocketPC",
+  "description": "Lightweight real-mode x86 PC virtual machine and DOS environment for running x86 applications, demos, and classic games on Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
